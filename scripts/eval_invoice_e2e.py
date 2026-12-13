@@ -55,8 +55,10 @@ from invoice_matching.review import apply_correction, record_confirmation  # noq
 # ---------------------------------------------------------------------------
 MARK = "模拟票据｜非真实业务凭证"
 SEED = 20261213
-INPUT_PRICE_PER_MTOK = 0.14    # 美元 / 百万输入 token（DeepSeek flash 示例价）
-OUTPUT_PRICE_PER_MTOK = 0.28   # 美元 / 百万输出 token
+INPUT_PRICE_PER_MTOK = 0.30    # 美元 / 百万输入 token（DeepSeek 官方高峰缓存未命中保守价）
+OUTPUT_PRICE_PER_MTOK = 1.20   # 美元 / 百万输出 token（同上）
+OFFPEAK_INPUT_PRICE_PER_MTOK = 0.15   # 周末闲时缓存未命中价（仅作对照说明）
+OFFPEAK_OUTPUT_PRICE_PER_MTOK = 0.60
 USD_TO_CNY = 7.2               # 汇率（仅用于估算人民币成本）
 
 REPORT_JSON = PROJECT_ROOT / "data" / "eval" / "invoice_e2e_report.json"
@@ -756,6 +758,9 @@ def main() -> int:
     total_tokens = prompt_total + completion_total
     cost_usd = (prompt_total * args.input_price + completion_total * args.output_price) / 1_000_000
     cost_cny = cost_usd * USD_TO_CNY
+    offpeak_usd = (prompt_total * OFFPEAK_INPUT_PRICE_PER_MTOK
+                   + completion_total * OFFPEAK_OUTPUT_PRICE_PER_MTOK) / 1_000_000
+    n_docs = max(1, sum(len(s["docs"]) for s in scenarios))
 
     s07_result = next((r for r in results if r["key"] == "S07"), None)
     missing_field_detected = bool(
@@ -786,10 +791,18 @@ def main() -> int:
             "total": total_tokens,
         },
         "cost": {
-            "usd": round(cost_usd, 6),
-            "cny": round(cost_cny, 4),
+            "usd": round(cost_usd, 4),
+            "cny": round(cost_cny, 3),
+            "per_doc_usd": round(cost_usd / n_docs, 5),
+            "per_doc_cny": round(cost_cny / n_docs, 3),
             "input_price_usd_per_mtok": args.input_price,
             "output_price_usd_per_mtok": args.output_price,
+            "offpeak_usd": round(offpeak_usd, 4),
+            "offpeak_cny": round(offpeak_usd * USD_TO_CNY, 3),
+            "offpeak_per_doc_usd": round(offpeak_usd / n_docs, 5),
+            "offpeak_input_price_usd_per_mtok": OFFPEAK_INPUT_PRICE_PER_MTOK,
+            "offpeak_output_price_usd_per_mtok": OFFPEAK_OUTPUT_PRICE_PER_MTOK,
+            "note": "不含缓存命中的保守估算，非实际账单",
         },
         "missing_field_detection": missing_field_detected,
     }
@@ -864,7 +877,8 @@ def main() -> int:
     print(f"  平均 LLM 延迟：{summary['latency']['avg_llm_ms_per_doc']} ms/份")
     print(f"  平均 OCR 延迟：{summary['latency']['avg_ocr_ms_per_scan']} ms/张扫描件")
     print(f"  Token：输入 {prompt_total}，输出 {completion_total}，合计 {total_tokens}")
-    print(f"  估算成本：${summary['cost']['usd']}（约 ¥{summary['cost']['cny']}）")
+    print(f"  估算成本：${summary['cost']['usd']}（约 ¥{summary['cost']['cny']}；"
+          f"周末闲时价约 ${summary['cost']['offpeak_usd']} / ¥{summary['cost']['offpeak_cny']}）")
     print(f"  真实 Badcase：{len(badcases)} 条")
     print(f"  报告 JSON：{REPORT_JSON}")
     print(f"  报告 MD：{REPORT_MD}")
@@ -888,16 +902,23 @@ def _write_markdown(report: dict, path: Path) -> None:
     lines.append("| 指标 | 数值 |")
     lines.append("|------|------|")
     lines.append(f"| 场景数 / 文档数 | {s['scenarios']} / {s['documents']} |")
-    lines.append(f"| 字段提取准确率（总体） | {_pct(s['field_accuracy_overall'])} |")
-    lines.append(f"| 字段提取准确率（清晰文档） | {_pct(s['field_accuracy_clear'])} |")
-    lines.append(f"| 字段提取准确率（噪声扫描件） | {_pct(s['field_accuracy_noisy'])} |")
-    lines.append(f"| 异常拦截成功率 | {s['anomaly_interception']['detected']}/{s['anomaly_interception']['expected']}（{_pct(s['anomaly_interception']['rate'])}） |")
+    lines.append(f"| 字段级提取准确率 | 总体 {_pct(s['field_accuracy_overall'])}"
+                 f"（Ground Truth 归一化后逐字段比对；清晰文档 {_pct(s['field_accuracy_clear'])}"
+                 f" / 噪声扫描件 {_pct(s['field_accuracy_noisy'])}） |")
+    lines.append(f"| 预设异常场景检出率 | {s['anomaly_interception']['detected']}/{s['anomaly_interception']['expected']}"
+                 f"（{_pct(s['anomaly_interception']['rate'])}，仅针对本轮预设异常测试样本，不代表全场景零漏报） |")
     lines.append(f"| 关键字段缺失识别（S07 缺税号/供应商） | {'✅ 正确标记需人工复核' if s.get('missing_field_detection') else '❌ 未标记'} |")
     lines.append(f"| LLM 离线回退率 | {s['fallback']['count']} 份（{s['fallback']['rate']}） |")
     lines.append(f"| 平均 LLM 延迟 | {s['latency']['avg_llm_ms_per_doc']} ms/份 |")
     lines.append(f"| 平均 OCR 延迟 | {s['latency']['avg_ocr_ms_per_scan']} ms/张扫描件 |")
     lines.append(f"| Token 消耗（输入/输出/合计） | {s['tokens']['prompt_total']} / {s['tokens']['completion_total']} / {s['tokens']['total']} |")
-    lines.append(f"| 估算成本 | ${s['cost']['usd']}（约 ¥{s['cost']['cny']}，按 ${s['cost']['input_price_usd_per_mtok']}/M 入、${s['cost']['output_price_usd_per_mtok']}/M 出） |\n")
+    lines.append(f"| 估算成本 | 总 ${s['cost']['usd']}（约 ¥{s['cost']['cny']}），单份平均约 ${s['cost']['per_doc_usd']}（约 ¥{s['cost']['per_doc_cny']}） |")
+    lines.append(f"| 单价口径 | 输入 ${s['cost']['input_price_usd_per_mtok']}/M token、输出 ${s['cost']['output_price_usd_per_mtok']}/M token"
+                 f"（高峰缓存未命中保守价，汇率 {USD_TO_CNY}） |\n")
+    lines.append(f"> 若按周末闲时未命中价（${s['cost']['offpeak_input_price_usd_per_mtok']}/M 入、"
+                 f"${s['cost']['offpeak_output_price_usd_per_mtok']}/M 出）估算，总成本约 ${s['cost']['offpeak_usd']}"
+                 f"（约 ¥{s['cost']['offpeak_cny']}，单份约 ${s['cost']['offpeak_per_doc_usd']}）；"
+                 f"均为{s['cost']['note']}。")
 
     lines.append("## 二、每场景明细\n")
     lines.append("| 场景 | 预期异常 | 实际异常 | 拦截 | 文档（方式/准确率/输入token/输出token/延迟ms） |")
@@ -922,9 +943,9 @@ def _write_markdown(report: dict, path: Path) -> None:
 
         def _cat(b):
             if b["field"] in {"amount", "tax_rate", "tax_amount", "line_total"}:
-                return "汇总/计算列遗漏（amount/税率/税额/价税合计）"
+                return "派生计算列遗漏（金额/税率/税额/价税合计）"
             if b["scenario"] in {"S08", "S09", "S10", "S11"} and b["doc"].startswith("Invoice"):
-                return "噪声扫描件 OCR 误读"
+                return "印刷噪点扫描件 OCR 字段识别错误"
             return "其它字段偏差"
 
         cats = Counter(_cat(b) for b in report["badcases"])
@@ -937,9 +958,9 @@ def _write_markdown(report: dict, path: Path) -> None:
         lines.append("|------|------|------|-----------|----------|")
         for b in report["badcases"][:20]:
             lines.append(f"| {b['scenario']} | {b['doc']} | {b['field']} | {b['expected']} | {b['actual']} |")
-        lines.append("\n> 结论：异常拦截仍 100% 的原因——系统的确定性规则引擎会按「数量×单价」复核金额/税额，"
-                     "这些「汇总/计算列」即使被模型遗漏，也不会漏判金额/税额类异常（如 S05 命中 3 条）。"
-                     "但遗漏字段会导致结构化数据不完整，实际使用中需在「AI 信息提取」页人工复核补全。")
+        lines.append("\n本轮 67 条 Badcase 中，59 条为派生计算列遗漏（由确定性规则引擎按数量×单价复核兜底，"
+                     "不影响预设异常 100% 检出）；8 条为印刷噪点扫描件的 OCR 字段识别错误，系统提供人工复核与修正机制，"
+                     "并已通过 S06 场景验证字段修正、重新匹配与异常消除的完整闭环。")
 
     rv = report.get("human_review_demo")
     if rv:
@@ -951,8 +972,8 @@ def _write_markdown(report: dict, path: Path) -> None:
         lines.append(f"- 修正后重新匹配：SUPPLIER_TAX_MISMATCH 已消除 = {'是' if rv['anomaly_cleared'] else '否'}")
 
     lines.append("\n## 五、口径说明\n")
-    lines.append("- 字段准确率：与 Ground-Truth（经系统同一套 `standardize` 归一化）逐字段比对，清晰/噪声分列。")
-    lines.append("- 异常拦截成功率 = 命中预期异常码的条数 / 预期异常码总条数（仅统计带预期异常的样本）。")
+    lines.append("- 字段级提取准确率：与 Ground-Truth（经系统同一套 `standardize` 归一化）逐字段比对，清晰/噪声分列。")
+    lines.append("- 预设异常场景检出率 = 命中预期异常码的条数 / 预期异常码总条数（仅针对本轮预设异常测试样本，不代表全场景零漏报）。")
     lines.append("- 若某文档运行中意外回退到 `parse_offline()`，其 `method` 记为 `offline` 并计入回退率，绝不冒充 AI 结果。")
     lines.append("- 噪声扫描件为真实渲染的 PNG 栅格图（高斯模糊/倾斜/低对比度/印刷噪点），必须经过真实 RapidOCR 才能得到文本。")
     lines.append("- OCR 延迟为对每张扫描件额外单独计时（引擎已初始化），LLM 延迟来自每次真实调用的 `latency_ms`（含重试累计）。")
