@@ -127,6 +127,7 @@ class Pipeline:
             "method_label": method_label,
             "confidence": result.confidence,
             "missing_fields": result.missing_fields,
+            "usage": result.usage,
             "warnings": warnings,
         }
 

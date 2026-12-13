@@ -261,6 +261,8 @@ class ExtractionResult:
     needs_review: list[str] = field(default_factory=list)
     raw_text: str = ""
     warnings: list[str] = field(default_factory=list)
+    # 真实 LLM 调用用量（prompt_tokens/completion_tokens/latency_ms），评测统计用；离线解析为 None。
+    usage: dict | None = None
 
 
 def entity_from_type(doc_type: DocumentType, data: dict[str, Any]):

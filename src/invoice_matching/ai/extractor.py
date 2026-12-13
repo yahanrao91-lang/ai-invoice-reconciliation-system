@@ -31,7 +31,7 @@ from ..processing.standardize import (
 )
 from ..schemas import DocumentSchema, validate_document_schema
 from .field_applicability import compute_completeness, filter_applicable_missing_fields
-from .llm_provider import LlmError, LlmProvider
+from .llm_provider import LlmError, LlmProvider, merge_usage
 from .prompts import SYSTEM_PROMPT, build_user_prompt
 
 log = get_logger(__name__)
@@ -62,7 +62,9 @@ def parse_json(raw: str) -> dict:
     raise LlmError("LLM 输出中未找到 JSON 对象")
 
 
-def schema_to_result(schema: DocumentSchema, raw_text: str = "") -> ExtractionResult:
+def schema_to_result(
+    schema: DocumentSchema, raw_text: str = "", usage: dict | None = None
+) -> ExtractionResult:
     dt = _TYPE_MAP[schema.document_type]
     data = _build_entity(dt, schema)
     # 只保留「当前文档类型适用」的缺失字段，避免其它类型的字段拉低完整度参考值。
@@ -79,6 +81,7 @@ def schema_to_result(schema: DocumentSchema, raw_text: str = "") -> ExtractionRe
         missing_fields=applicable_missing,
         needs_review=schema.needs_review or [],
         raw_text=raw_text,
+        usage=usage,
     )
 
 
@@ -151,20 +154,31 @@ def extract_with_llm(text: str, provider: LlmProvider) -> ExtractionResult:
         {"role": "user", "content": build_user_prompt(text)},
     ]
     raw = provider.chat(messages, temperature=0.0)
+    last = getattr(provider, "last_usage", None)
+    usage = last.to_dict() if last is not None else None
     obj = parse_json(raw)
     schema = validate_document_schema(obj)
-    return schema_to_result(schema, raw_text=text)
+    return schema_to_result(schema, raw_text=text, usage=usage)
 
 
 def extract_with_llm_retry(
     text: str, provider: LlmProvider, max_retries: int = 2
 ) -> ExtractionResult:
-    """有限次数重试；记录失败原因，最终失败抛出 LlmError。"""
+    """有限次数重试；记录失败原因，最终失败抛出 LlmError。
+
+    用量（token/延迟）在多次重试间累计，供评测统计真实消耗。
+    """
     last_err: Exception | None = None
+    total_usage: dict | None = None
     for attempt in range(max_retries + 1):
         try:
-            return extract_with_llm(text, provider)
+            result = extract_with_llm(text, provider)
+            total_usage = merge_usage(total_usage, result.usage)
+            result.usage = total_usage
+            return result
         except (LlmError, ValidationError, ValueError, KeyError) as exc:
             last_err = exc
+            last = getattr(provider, "last_usage", None)
+            total_usage = merge_usage(total_usage, last.to_dict() if last is not None else None)
             log.warning("AI 提取第 %d/%d 次失败：%s", attempt + 1, max_retries + 1, exc)
     raise LlmError(f"AI 结构化提取失败（已重试 {max_retries} 次）：{last_err}")
