@@ -10,7 +10,7 @@
 
 ## 实测效果与成本基准（Real DeepSeek API + RapidOCR）
 
-> 90 秒完整实操演示：[待替换为 B 站无剪辑演示视频链接]
+> 90 秒完整实操演示：[点击观看 B 站无剪辑实操演示](https://www.bilibili.com/video/BV1aRCCzqEG8/)
 
 完整端到端评测报告见 [docs/invoice_e2e_eval_report.md](docs/invoice_e2e_eval_report.md)。
 
